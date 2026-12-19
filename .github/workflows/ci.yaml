@@ -11,6 +11,11 @@ on:
       - opened
       - reopened
       - synchronize
+env:
+  IMAGE_NAME: ghcr.io/${{github.repository}}
+  # Images are only published for pushes to the internal-use branch. For any
+  # other event they are built to check that they can be.
+  PUBLISH: ${{github.event_name == 'push' && github.ref == 'refs/heads/internal-use'}}
 concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"
   cancel-in-progress: "${{ !contains(github.ref, 'main')}}"
@@ -65,15 +70,20 @@ jobs:
   build_release:
     name: "Build every target"
     runs-on: ${{matrix.runner}}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: aarch64-unknown-linux-musl
-            release_triple: arm64-unknown-linux-musl
+            platform: linux/arm64
+            arch: arm64
             runner: ubuntu-24.04-arm
           - target: x86_64-unknown-linux-musl
-            release_triple: amd64-unknown-linux-musl
+            platform: linux/amd64
+            arch: amd64
             runner: ubuntu-24.04
     steps:
       - name: "Checkout project"
@@ -90,39 +100,10 @@ jobs:
       - name: "Build target for ${{matrix.target}}"
         run: cargo build --release --locked --target ${{matrix.target}}
 
-      - name: "Upload release artifact"
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{matrix.release_triple}}
-          path: target/${{matrix.target}}/release/appsignal-kubernetes
-          if-no-files-found: error
-          retention-days: 7
-
-  image:
-    name: "Build the image"
-    needs: [build_release]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    env:
-      IMAGE_NAME: ghcr.io/${{github.repository}}
-      # The image is only published for pushes to the internal-use branch.
-      # For any other event it is built to check that it can be.
-      PUBLISH: ${{github.event_name == 'push' && github.ref == 'refs/heads/internal-use'}}
-    steps:
-      - name: "Checkout project"
-        uses: actions/checkout@v4
-
-      # Downloads each artifact into a directory named after it, which is
-      # the layout the Dockerfile copies from.
-      - name: "Download release artifacts"
-        uses: actions/download-artifact@v8
-        with:
-          path: release
-
-      - name: "Restore the executable bit"
-        run: chmod +x release/*/appsignal-kubernetes
+      - name: "Copy the release artifact to the release directory"
+        run: |
+          mkdir -p release/${{matrix.arch}}-unknown-linux-musl
+          cp target/${{matrix.target}}/release/appsignal-kubernetes release/${{matrix.arch}}-unknown-linux-musl/
 
       - name: "Set up Docker Buildx"
         uses: docker/setup-buildx-action@v4
@@ -135,16 +116,42 @@ jobs:
           username: ${{github.actor}}
           password: ${{secrets.GITHUB_TOKEN}}
 
-      - name: "Build and publish the image"
+      - name: "Build and push ${{matrix.arch}} image"
         uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{matrix.platform}}
+          pull: true
           push: ${{env.PUBLISH == 'true'}}
           tags: |
-            ${{env.IMAGE_NAME}}:internal-use
-            ${{env.IMAGE_NAME}}:${{github.sha}}
+            ${{env.IMAGE_NAME}}:latest-${{matrix.arch}}
+            ${{env.IMAGE_NAME}}:${{github.sha}}-${{matrix.arch}}
           labels: |
             org.opencontainers.image.source=${{github.server_url}}/${{github.repository}}
             org.opencontainers.image.revision=${{github.sha}}
+
+  create_manifest:
+    name: "Create the multi-platform manifest"
+    needs: [build_release]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/internal-use'
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: "Login to the GitHub container registry"
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{github.actor}}
+          password: ${{secrets.GITHUB_TOKEN}}
+
+      - name: "Create and push multi-platform manifest"
+        run: |
+          docker buildx imagetools create -t "$IMAGE_NAME:latest" \
+            "$IMAGE_NAME:latest-amd64" \
+            "$IMAGE_NAME:latest-arm64"
+
+          docker buildx imagetools create -t "$IMAGE_NAME:${{github.sha}}" \
+            "$IMAGE_NAME:${{github.sha}}-amd64" \
+            "$IMAGE_NAME:${{github.sha}}-arm64"
