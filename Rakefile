@@ -14,6 +14,10 @@ TARGETS = {
   "aarch64-unknown-linux-musl" => {
     :release_triple => "arm64-unknown-linux-musl",
     :docker_platform => "linux/arm64"
+  },
+  "armv7-unknown-linux-musleabihf" => {
+    :release_triple => "arm-unknown-linux-musl",
+    :docker_platform => "linux/arm/v7"
   }
 }.freeze
 
