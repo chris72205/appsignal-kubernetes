@@ -173,3 +173,41 @@ jobs:
             "$IMAGE_NAME:${{github.sha}}-amd64" \
             "$IMAGE_NAME:${{github.sha}}-arm64" \
             "$IMAGE_NAME:${{github.sha}}-arm"
+
+  publish_chart:
+    name: "Publish the Helm chart"
+    # The chart's default image tag is the commit it is published for, so it
+    # is only published once the image for that commit exists.
+    needs: [create_manifest]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/internal-use'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CHART_REGISTRY: ghcr.io/${{github.repository_owner}}/charts
+    steps:
+      - name: "Checkout project"
+        uses: actions/checkout@v4
+
+      - name: "Install Helm"
+        uses: azure/setup-helm@v4
+        with:
+          version: 'v3.14.0'
+
+      # Every commit gets a chart version of its own, made of the version in
+      # Chart.yaml and the short commit hash. The app version is the full
+      # commit hash, which is the tag of the image built from that commit.
+      - name: "Package the chart"
+        run: |
+          chart_version="$(helm show chart charts/appsignal-kubernetes | sed -n 's/^version: //p')"
+          helm package charts/appsignal-kubernetes \
+            --version "$chart_version-g${GITHUB_SHA::7}" \
+            --app-version "$GITHUB_SHA" \
+            --destination tmp/chart
+
+      - name: "Login to the GitHub container registry"
+        run: echo "${{secrets.GITHUB_TOKEN}}" | helm registry login ghcr.io --username "${{github.actor}}" --password-stdin
+
+      - name: "Push the chart"
+        run: helm push tmp/chart/appsignal-kubernetes-*.tgz "oci://$CHART_REGISTRY"
