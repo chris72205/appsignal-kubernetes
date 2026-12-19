@@ -84,6 +84,13 @@ spec:
             secretKeyRef:
               name: appsignal
               key: api-key
+              optional: true
+        - name: APPSIGNAL_NAMESPACE_API_KEY_MAP
+          valueFrom:
+            secretKeyRef:
+              name: appsignal
+              key: namespace-api-key-map
+              optional: true
         - name: RUST_LOG
           value: info
         resources:
