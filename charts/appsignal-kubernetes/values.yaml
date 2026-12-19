@@ -25,6 +25,11 @@ appsignal:
   secretName: "appsignal"
   # Secret key containing the API key
   secretKey: "api-key"
+  # Secret name containing the map of namespaces to API keys. When the Secret
+  # has this map, it is used and the API key above is ignored.
+  namespaceApiKeyMapSecretName: "appsignal"
+  # Secret key containing the map of namespaces to API keys
+  namespaceApiKeyMapSecretKey: "namespace-api-key-map"
 
 # Log level for the application
 logLevel: "info"

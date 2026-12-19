@@ -100,6 +100,13 @@ spec:
             secretKeyRef:
               name: {{ .Values.appsignal.secretName }}
               key: {{ .Values.appsignal.secretKey }}
+              optional: true
+        - name: APPSIGNAL_NAMESPACE_API_KEY_MAP
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.appsignal.namespaceApiKeyMapSecretName }}
+              key: {{ .Values.appsignal.namespaceApiKeyMapSecretKey }}
+              optional: true
         - name: RUST_LOG
           value: {{ .Values.logLevel }}
         resources:

@@ -9,6 +9,7 @@ use kube::{Api, ResourceExt};
 use log::{info, trace, warn};
 use protobuf::Message;
 use reqwest::{Client, Response, Url};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::time::Duration;
@@ -28,6 +29,11 @@ use crate::ownership::{OwnershipResolver, ResourceIdentifier};
 // The body of a request to AppSignal will only exceed this threshold
 // if a single metric somehow exceeds it.
 const BATCH_SIZE_THRESHOLD: u32 = 400_000;
+
+const DEFAULT_ENDPOINT: &str = "https://appsignal-endpoint.net";
+const API_KEY_VARIABLE: &str = "APPSIGNAL_API_KEY";
+const NAMESPACE_API_KEY_MAP_VARIABLE: &str = "APPSIGNAL_NAMESPACE_API_KEY_MAP";
+const ENDPOINT_VARIABLE: &str = "APPSIGNAL_ENDPOINT";
 
 type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -546,39 +552,200 @@ impl KubernetesMetrics {
     }
 }
 
-struct Config {
-    endpoint: String,
+// One AppSignal app that metrics are sent to.
+struct Destination {
     api_key: String,
+    // The namespaces whose pod and volume metrics this app receives.
+    // `None` means every namespace.
+    namespaces: Option<BTreeSet<String>>,
+}
+
+impl Destination {
+    // Whether a metric belongs to this app. The namespace is that of the pod
+    // the metric is about; metrics that are not about a pod (node metrics)
+    // have none and are sent to every app.
+    fn accepts(&self, namespace: Option<&str>) -> bool {
+        match (namespace, &self.namespaces) {
+            (Some(namespace), Some(namespaces)) => namespaces.contains(namespace),
+            _ => true,
+        }
+    }
+
+    // How this app is named in log messages. It must never include the API
+    // key.
+    fn description(&self) -> String {
+        match &self.namespaces {
+            Some(namespaces) => {
+                let namespaces: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+                format!("the Appsignal app for namespaces {}", namespaces.join(", "))
+            }
+            None => "Appsignal".to_owned(),
+        }
+    }
 }
 
 // The configuration is logged at startup, so the API key must never be part
 // of its debug output.
-impl fmt::Debug for Config {
+impl fmt::Debug for Destination {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Config")
-            .field("endpoint", &self.endpoint)
-            .field("api_key", &"[REDACTED]")
-            .finish()
+        let mut output = f.debug_struct("Destination");
+        match &self.namespaces {
+            Some(namespaces) => output.field("namespaces", namespaces),
+            None => output.field("namespaces", &format_args!("all")),
+        };
+        output.field("api_key", &"[REDACTED]").finish()
     }
 }
 
+#[derive(Debug)]
+struct Config {
+    endpoint: String,
+    destinations: Vec<Destination>,
+}
+
 impl Config {
-    fn from_env() -> Config {
-        Config {
-            api_key: env::var("APPSIGNAL_API_KEY").expect("APPSIGNAL_API_KEY not set"),
-            endpoint: env::var("APPSIGNAL_ENDPOINT")
-                .unwrap_or("https://appsignal-endpoint.net".to_owned()),
+    fn from_env() -> Result<Config, String> {
+        Config::from_values(
+            env::var(API_KEY_VARIABLE).ok(),
+            env::var(NAMESPACE_API_KEY_MAP_VARIABLE).ok(),
+            env::var(ENDPOINT_VARIABLE).ok(),
+        )
+    }
+
+    // Builds the configuration from the values of the environment variables.
+    // A variable that is empty is treated as one that is not set.
+    //
+    // When a namespace map is given it decides on its own what is sent where,
+    // and the single API key is ignored.
+    fn from_values(
+        api_key: Option<String>,
+        namespace_api_key_map: Option<String>,
+        endpoint: Option<String>,
+    ) -> Result<Config, String> {
+        let endpoint = non_empty(endpoint).unwrap_or(DEFAULT_ENDPOINT.to_owned());
+
+        let destinations = match (non_empty(namespace_api_key_map), non_empty(api_key)) {
+            (Some(namespace_api_key_map), _) => {
+                let mut destinations: Vec<Destination> = Vec::new();
+
+                // Namespaces that share an API key belong to the same app.
+                for (namespace, api_key) in parse_namespace_api_key_map(&namespace_api_key_map)? {
+                    let namespaces = match destinations
+                        .iter_mut()
+                        .find(|destination| destination.api_key == api_key)
+                    {
+                        Some(destination) => &mut destination.namespaces,
+                        None => {
+                            destinations.push(Destination {
+                                api_key,
+                                namespaces: None,
+                            });
+                            &mut destinations.last_mut().unwrap().namespaces
+                        }
+                    };
+
+                    namespaces
+                        .get_or_insert_with(BTreeSet::new)
+                        .insert(namespace);
+                }
+
+                destinations
+            }
+            (None, Some(api_key)) => vec![Destination {
+                api_key,
+                namespaces: None,
+            }],
+            (None, None) => {
+                return Err(format!(
+                    "Neither {} nor {} is set",
+                    NAMESPACE_API_KEY_MAP_VARIABLE, API_KEY_VARIABLE
+                ))
+            }
+        };
+
+        Ok(Config {
+            endpoint,
+            destinations,
+        })
+    }
+
+    // Whether the metrics of pods in this namespace are sent to any app.
+    fn collects_namespace(&self, namespace: &str) -> bool {
+        self.destinations
+            .iter()
+            .any(|destination| destination.accepts(Some(namespace)))
+    }
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+// Parses a map in the form `namespace=key,namespace=key`.
+//
+// The error messages point at an entry by its position or its namespace, and
+// never repeat the entry itself, because it may hold an API key.
+fn parse_namespace_api_key_map(value: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+
+    let entries = value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty());
+
+    for (index, entry) in entries.enumerate() {
+        let position = index + 1;
+
+        let (namespace, api_key) = entry.split_once('=').ok_or_else(|| {
+            format!(
+                "Entry {} of {} is not in the form namespace=key",
+                position, NAMESPACE_API_KEY_MAP_VARIABLE
+            )
+        })?;
+        let namespace = namespace.trim();
+        let api_key = api_key.trim();
+
+        if namespace.is_empty() {
+            return Err(format!(
+                "Entry {} of {} has no namespace",
+                position, NAMESPACE_API_KEY_MAP_VARIABLE
+            ));
+        }
+
+        if api_key.is_empty() {
+            return Err(format!(
+                "Namespace {} in {} has no API key",
+                namespace, NAMESPACE_API_KEY_MAP_VARIABLE
+            ));
+        }
+
+        if map
+            .insert(namespace.to_owned(), api_key.to_owned())
+            .is_some()
+        {
+            return Err(format!(
+                "Namespace {} is listed more than once in {}",
+                namespace, NAMESPACE_API_KEY_MAP_VARIABLE
+            ));
         }
     }
+
+    if map.is_empty() {
+        return Err(format!("{} has no entries", NAMESPACE_API_KEY_MAP_VARIABLE));
+    }
+
+    Ok(map)
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     env_logger::init();
 
+    let config = Config::from_env()?;
+
     info!(
         "Starting Appsignal for Kubernetes with configuration: {:?}",
-        Config::from_env()
+        config
     );
 
     let client = kube::Client::try_default().await?;
@@ -590,7 +757,7 @@ async fn main() -> Result<(), Error> {
     loop {
         interval.tick().await;
 
-        match run(&client, &mut resolver, previous).await {
+        match run(&client, &mut resolver, &config, previous).await {
             Ok(results) => previous = results,
             Err(err) => {
                 warn!("Failed to extract and report metrics: {}", err);
@@ -605,6 +772,7 @@ async fn main() -> Result<(), Error> {
 async fn run(
     client: &kube::Client,
     resolver: &mut OwnershipResolver,
+    config: &Config,
     previous: Vec<KubernetesMetrics>,
 ) -> Result<Vec<KubernetesMetrics>, Error> {
     info!("Extracting metrics from Kubernetes cluster");
@@ -616,7 +784,10 @@ async fn run(
     let pods_list = pods.list(&ListParams::default()).await?;
 
     let mut metrics = Vec::new();
-    let mut payload = Vec::new();
+
+    // The metrics to send, each with the namespace of the pod it is about.
+    // Node metrics are not about a pod and have none.
+    let mut payload: Vec<(Option<String>, KubernetesMetrics)> = Vec::new();
 
     // Collect all stats/summary data from all nodes
     let mut stats_data = std::collections::HashMap::new();
@@ -656,7 +827,7 @@ async fn run(
             node_metric.extract_node_labels(&nodes_list);
 
             if let Some(metric) = node_metric.delta_from(previous.clone()) {
-                payload.push(metric);
+                payload.push((None, metric));
             }
 
             metrics.push(node_metric.clone());
@@ -678,6 +849,13 @@ async fn run(
         // Process volume metrics
         if let Some(pods) = kube_response["pods"].as_array() {
             for pod in pods {
+                // A volume belongs to the namespace of the pod that mounts it.
+                let namespace = pod["podRef"]["namespace"].as_str().unwrap_or_default();
+
+                if !config.collects_namespace(namespace) {
+                    continue;
+                }
+
                 if let Some(volumes) = pod["volume"].as_array() {
                     for volume in volumes {
                         if let Some(volume_metric) = KubernetesMetrics::from_volume_json(
@@ -685,7 +863,7 @@ async fn run(
                             volume.clone(),
                         ) {
                             if let Some(metric) = volume_metric.delta_from(previous.clone()) {
-                                payload.push(metric);
+                                payload.push((Some(namespace.to_owned()), metric));
                             }
 
                             metrics.push(volume_metric.clone());
@@ -701,6 +879,12 @@ async fn run(
     // Process all pods from Kubernetes API
     for pod in &pods_list {
         if let Some(mut pod_metric) = KubernetesMetrics::from_pod_api(pod) {
+            // Pods in namespaces that are not sent to any app are left out
+            // before anything else is looked up for them.
+            if !config.collects_namespace(&pod_metric.pod_namespace) {
+                continue;
+            }
+
             // Without stats, a pod on an unreachable node would be reported
             // with zero resource usage and a bogus network delta. Leave it
             // out until its node can be reached again.
@@ -729,7 +913,7 @@ async fn run(
             }
 
             if let Some(metric) = pod_metric.delta_from(previous.clone()) {
-                payload.push(metric);
+                payload.push((Some(pod_metric.pod_namespace.clone()), metric));
             }
 
             metrics.push(pod_metric.clone());
@@ -740,44 +924,96 @@ async fn run(
 
     info!("Extracted {} metrics", metrics.len());
 
-    let config = Config::from_env();
     let base = Url::parse(&config.endpoint).expect("Could not parse endpoint");
-    let path = format!("metrics/kubernetes?api_key={}", config.api_key);
-    let url = base.join(&path).expect("Could not build request URL");
 
     let reqwest_client = Client::builder().timeout(Duration::from_secs(30)).build()?;
 
-    info!("Sending {} metrics to Appsignal", payload.len());
+    let mut first_error = None;
 
-    let mut batch_message = KubernetesMetricsBatch::new();
-    for metric in payload.into_iter() {
-        batch_message.mut_metrics().push(metric);
-        if batch_message.compute_size() > BATCH_SIZE_THRESHOLD {
-            // Remove the metric that went over the threshold from the batch,
-            // unless it is the only metric in the batch.
-            let metric = if batch_message.mut_metrics().len() > 1 {
-                metrics.pop()
-            } else {
-                None
-            };
+    for destination in &config.destinations {
+        let destination_payload: Vec<KubernetesMetrics> = payload
+            .iter()
+            .filter(|(namespace, _)| destination.accepts(namespace.as_deref()))
+            .map(|(_, metric)| metric.clone())
+            .collect();
 
-            let batch = std::mem::take(&mut batch_message);
-            send_batch(batch, &url, &reqwest_client).await?;
+        info!(
+            "Sending {} metrics to {}",
+            destination_payload.len(),
+            destination.description()
+        );
 
-            // Add the metric that went over the threshold to the next batch.
-            if let Some(metric) = metric {
-                batch_message.mut_metrics().push(metric);
-            }
+        // A failure to send to one app must not prevent the metrics for the
+        // other apps from being sent.
+        if let Err(err) =
+            send_to_destination(destination_payload, destination, &base, &reqwest_client).await
+        {
+            warn!(
+                "Failed to send metrics to {}: {}",
+                destination.description(),
+                err
+            );
+            first_error.get_or_insert(err);
         }
     }
 
-    if !batch_message.get_metrics().is_empty() {
-        send_batch(batch_message, &url, &reqwest_client).await?;
+    if let Some(err) = first_error {
+        return Err(err);
     }
 
     info!("All metrics sent");
 
     Ok(metrics)
+}
+
+async fn send_to_destination(
+    metrics: Vec<KubernetesMetrics>,
+    destination: &Destination,
+    base: &Url,
+    client: &Client,
+) -> Result<(), Error> {
+    let path = format!("metrics/kubernetes?api_key={}", destination.api_key);
+    let url = base.join(&path).expect("Could not build request URL");
+
+    for batch in split_into_batches(metrics) {
+        send_batch(batch, &url, client).await?;
+    }
+
+    Ok(())
+}
+
+// Splits metrics into batches that stay under the batch size threshold. A
+// batch only exceeds the threshold if a single metric somehow exceeds it.
+fn split_into_batches(metrics: Vec<KubernetesMetrics>) -> Vec<KubernetesMetricsBatch> {
+    let mut batches = Vec::new();
+    let mut batch = KubernetesMetricsBatch::new();
+
+    for metric in metrics {
+        batch.mut_metrics().push(metric);
+
+        if batch.compute_size() > BATCH_SIZE_THRESHOLD {
+            // Remove the metric that went over the threshold from the batch,
+            // unless it is the only metric in the batch.
+            let metric = if batch.get_metrics().len() > 1 {
+                batch.mut_metrics().pop()
+            } else {
+                None
+            };
+
+            batches.push(std::mem::take(&mut batch));
+
+            // Add the metric that went over the threshold to the next batch.
+            if let Some(metric) = metric {
+                batch.mut_metrics().push(metric);
+            }
+        }
+    }
+
+    if !batch.get_metrics().is_empty() {
+        batches.push(batch);
+    }
+
+    batches
 }
 
 async fn send_batch(
@@ -829,7 +1065,11 @@ fn now_timestamp() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::{send_batch, Config, KubernetesMetrics, KubernetesMetricsBatch};
+    use crate::{
+        parse_namespace_api_key_map, send_batch, split_into_batches, Config, Destination,
+        KubernetesMetrics, KubernetesMetricsBatch, BATCH_SIZE_THRESHOLD,
+    };
+    use protobuf::Message;
     use reqwest::{Client, Url};
     use serde_json::json;
     use std::assert_eq;
@@ -1349,18 +1589,297 @@ mod tests {
         assert_eq!(2048, metric.network_tx_bytes);
     }
 
+    fn config_from(api_key: Option<&str>, map: Option<&str>) -> Result<Config, String> {
+        Config::from_values(api_key.map(str::to_owned), map.map(str::to_owned), None)
+    }
+
+    fn namespaces_of(destination: &Destination) -> Option<Vec<&str>> {
+        destination
+            .namespaces
+            .as_ref()
+            .map(|namespaces| namespaces.iter().map(String::as_str).collect())
+    }
+
+    fn metric_of_size(name: &str, size: usize) -> KubernetesMetrics {
+        let mut metric = KubernetesMetrics::new();
+        metric.set_node_name(name.to_owned());
+        metric.set_pod_name("x".repeat(size));
+        metric
+    }
+
+    fn names_in(batch: &KubernetesMetricsBatch) -> Vec<&str> {
+        batch
+            .get_metrics()
+            .iter()
+            .map(|metric| metric.get_node_name())
+            .collect()
+    }
+
     #[test]
-    fn config_debug_output_redacts_api_key() {
-        let config = Config {
-            endpoint: "https://example.com".to_owned(),
-            api_key: "secret-push-api-key".to_owned(),
-        };
+    fn parse_namespace_api_key_map_with_valid_map() {
+        let map = parse_namespace_api_key_map("web=key-a,jobs=key-b").unwrap();
 
-        let output = format!("{:?}", config);
+        assert_eq!(2, map.len());
+        assert_eq!("key-a", map["web"]);
+        assert_eq!("key-b", map["jobs"]);
+    }
 
-        assert!(!output.contains("secret-push-api-key"));
-        assert!(output.contains("https://example.com"));
-        assert!(output.contains("[REDACTED]"));
+    #[test]
+    fn parse_namespace_api_key_map_ignores_whitespace_and_empty_entries() {
+        let map = parse_namespace_api_key_map(" web = key-a ,\n jobs=key-b,, ").unwrap();
+
+        assert_eq!(2, map.len());
+        assert_eq!("key-a", map["web"]);
+        assert_eq!("key-b", map["jobs"]);
+    }
+
+    #[test]
+    fn parse_namespace_api_key_map_rejects_malformed_maps() {
+        let malformed = [
+            // No separator between namespace and key
+            "web=key-a,secret-key",
+            // No namespace
+            "web=key-a,=secret-key",
+            // No key
+            "web=secret-key,jobs=",
+            // The same namespace twice
+            "web=secret-key,web=secret-other",
+            // No entries at all
+            " , ",
+        ];
+
+        for value in malformed {
+            let error = parse_namespace_api_key_map(value).unwrap_err();
+
+            assert!(
+                error.contains("APPSIGNAL_NAMESPACE_API_KEY_MAP"),
+                "Error does not name the variable: {}",
+                error
+            );
+            assert!(!error.contains("secret"), "Error contains a key: {}", error);
+        }
+    }
+
+    #[test]
+    fn config_with_only_an_api_key_sends_everything_to_it() {
+        let config = config_from(Some("key-a"), None).unwrap();
+
+        assert_eq!("https://appsignal-endpoint.net", config.endpoint);
+        assert_eq!(1, config.destinations.len());
+        assert_eq!("key-a", config.destinations[0].api_key);
+        assert_eq!(None, config.destinations[0].namespaces);
+    }
+
+    #[test]
+    fn config_with_a_namespace_map_groups_namespaces_by_api_key() {
+        let config = config_from(None, Some("web=key-a,jobs=key-b,api=key-a")).unwrap();
+
+        assert_eq!(2, config.destinations.len());
+        assert_eq!("key-a", config.destinations[0].api_key);
+        assert_eq!(
+            Some(vec!["api", "web"]),
+            namespaces_of(&config.destinations[0])
+        );
+        assert_eq!("key-b", config.destinations[1].api_key);
+        assert_eq!(Some(vec!["jobs"]), namespaces_of(&config.destinations[1]));
+    }
+
+    #[test]
+    fn config_with_a_namespace_map_ignores_the_api_key() {
+        let config = config_from(Some("key-default"), Some("web=key-a")).unwrap();
+
+        assert_eq!(1, config.destinations.len());
+        assert_eq!("key-a", config.destinations[0].api_key);
+        assert_eq!(Some(vec!["web"]), namespaces_of(&config.destinations[0]));
+    }
+
+    #[test]
+    fn config_treats_empty_values_as_not_set() {
+        let config = Config::from_values(
+            Some("key-a".to_owned()),
+            Some(" ".to_owned()),
+            Some("".to_owned()),
+        )
+        .unwrap();
+
+        assert_eq!("https://appsignal-endpoint.net", config.endpoint);
+        assert_eq!(1, config.destinations.len());
+        assert_eq!(None, config.destinations[0].namespaces);
+    }
+
+    #[test]
+    fn config_uses_the_given_endpoint() {
+        let config = Config::from_values(
+            Some("key-a".to_owned()),
+            None,
+            Some("https://example.com".to_owned()),
+        )
+        .unwrap();
+
+        assert_eq!("https://example.com", config.endpoint);
+    }
+
+    #[test]
+    fn config_without_an_api_key_or_namespace_map_is_an_error() {
+        for api_key in [None, Some("")] {
+            let error = config_from(api_key, None).unwrap_err();
+
+            assert!(error.contains("APPSIGNAL_API_KEY"));
+            assert!(error.contains("APPSIGNAL_NAMESPACE_API_KEY_MAP"));
+        }
+    }
+
+    #[test]
+    fn config_with_a_malformed_namespace_map_is_an_error() {
+        let error = config_from(Some("key-default"), Some("web")).unwrap_err();
+
+        assert!(error.contains("APPSIGNAL_NAMESPACE_API_KEY_MAP"));
+    }
+
+    #[test]
+    fn config_debug_output_redacts_api_keys() {
+        let configs = [
+            config_from(Some("secret-push-api-key"), None).unwrap(),
+            config_from(
+                Some("secret-push-api-key"),
+                Some("web=secret-key-a,jobs=secret-key-b"),
+            )
+            .unwrap(),
+        ];
+
+        for config in configs {
+            let output = format!("{:?} {:#?}", config, config);
+
+            assert!(
+                !output.contains("secret"),
+                "Output contains a key: {}",
+                output
+            );
+            assert!(output.contains("https://appsignal-endpoint.net"));
+            assert!(output.contains("[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn config_debug_output_names_the_namespaces() {
+        let config = config_from(None, Some("web=secret-key-a")).unwrap();
+        assert!(format!("{:?}", config).contains("web"));
+
+        let config = config_from(Some("secret-push-api-key"), None).unwrap();
+        assert!(format!("{:?}", config).contains("namespaces: all"));
+    }
+
+    #[test]
+    fn destination_description_does_not_contain_the_api_key() {
+        let config = config_from(None, Some("web=secret-key-a,api=secret-key-a")).unwrap();
+        let description = config.destinations[0].description();
+
+        assert!(description.contains("api, web"));
+        assert!(!description.contains("secret"));
+
+        let config = config_from(Some("secret-push-api-key"), None).unwrap();
+
+        assert!(!config.destinations[0].description().contains("secret"));
+    }
+
+    #[test]
+    fn namespace_map_routes_pods_and_volumes_to_the_app_of_their_namespace() {
+        let config = config_from(None, Some("web=key-a,jobs=key-b,api=key-a")).unwrap();
+        let (app_a, app_b) = (&config.destinations[0], &config.destinations[1]);
+
+        assert!(app_a.accepts(Some("web")));
+        assert!(app_a.accepts(Some("api")));
+        assert!(!app_a.accepts(Some("jobs")));
+
+        assert!(app_b.accepts(Some("jobs")));
+        assert!(!app_b.accepts(Some("web")));
+        assert!(!app_b.accepts(Some("api")));
+    }
+
+    #[test]
+    fn namespace_map_drops_namespaces_that_are_not_in_it() {
+        let config = config_from(None, Some("web=key-a,jobs=key-b")).unwrap();
+
+        assert!(config.collects_namespace("web"));
+        assert!(config.collects_namespace("jobs"));
+        assert!(!config.collects_namespace("kube-system"));
+        assert!(!config.collects_namespace(""));
+
+        for destination in &config.destinations {
+            assert!(!destination.accepts(Some("kube-system")));
+            assert!(!destination.accepts(Some("")));
+        }
+    }
+
+    #[test]
+    fn namespace_map_sends_node_metrics_to_every_app() {
+        let config = config_from(None, Some("web=key-a,jobs=key-b")).unwrap();
+
+        for destination in &config.destinations {
+            assert!(destination.accepts(None));
+        }
+    }
+
+    #[test]
+    fn single_api_key_receives_every_namespace() {
+        let config = config_from(Some("key-a"), None).unwrap();
+
+        assert!(config.collects_namespace("web"));
+        assert!(config.collects_namespace("kube-system"));
+        assert!(config.collects_namespace(""));
+        assert!(config.destinations[0].accepts(Some("web")));
+        assert!(config.destinations[0].accepts(Some("")));
+        assert!(config.destinations[0].accepts(None));
+    }
+
+    #[test]
+    fn split_into_batches_with_no_metrics() {
+        assert!(split_into_batches(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn split_into_batches_keeps_small_payloads_in_one_batch() {
+        let batches = split_into_batches(vec![
+            metric_of_size("first", 1_000),
+            metric_of_size("second", 1_000),
+        ]);
+
+        assert_eq!(1, batches.len());
+        assert_eq!(vec!["first", "second"], names_in(&batches[0]));
+    }
+
+    #[test]
+    fn split_into_batches_starts_a_new_batch_at_the_threshold() {
+        let batches = split_into_batches(vec![
+            metric_of_size("first", 150_000),
+            metric_of_size("second", 150_000),
+            metric_of_size("third", 150_000),
+            metric_of_size("fourth", 150_000),
+            metric_of_size("fifth", 150_000),
+        ]);
+
+        assert_eq!(3, batches.len());
+        assert_eq!(vec!["first", "second"], names_in(&batches[0]));
+        assert_eq!(vec!["third", "fourth"], names_in(&batches[1]));
+        assert_eq!(vec!["fifth"], names_in(&batches[2]));
+
+        for batch in &batches {
+            assert!(batch.compute_size() <= BATCH_SIZE_THRESHOLD);
+        }
+    }
+
+    #[test]
+    fn split_into_batches_sends_an_oversized_metric_on_its_own() {
+        let batches = split_into_batches(vec![
+            metric_of_size("first", 1_000),
+            metric_of_size("oversized", 500_000),
+            metric_of_size("third", 1_000),
+        ]);
+
+        assert_eq!(3, batches.len());
+        assert_eq!(vec!["first"], names_in(&batches[0]));
+        assert_eq!(vec!["oversized"], names_in(&batches[1]));
+        assert_eq!(vec!["third"], names_in(&batches[2]));
     }
 
     #[tokio::test]
