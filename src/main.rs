@@ -10,6 +10,7 @@ use log::{info, trace, warn};
 use protobuf::Message;
 use reqwest::{Client, Response, Url};
 use std::env;
+use std::fmt;
 use std::time::Duration;
 
 mod protocol {
@@ -545,10 +546,20 @@ impl KubernetesMetrics {
     }
 }
 
-#[derive(Debug)]
 struct Config {
     endpoint: String,
     api_key: String,
+}
+
+// The configuration is logged at startup, so the API key must never be part
+// of its debug output.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Config {
@@ -752,7 +763,15 @@ async fn send_batch(
 ) -> Result<Response, Error> {
     let batch_bytes = batch.write_to_bytes().expect("Could not serialize batch");
 
-    let response = client.post(url.clone()).body(batch_bytes).send().await?;
+    // The request URL carries the API key in its query string, and reqwest
+    // includes the URL in its error messages. Strip it so that a failed
+    // request cannot leak the key into the logs.
+    let response = client
+        .post(url.clone())
+        .body(batch_bytes)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
 
     let status = response.status();
 
@@ -786,7 +805,8 @@ fn now_timestamp() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::KubernetesMetrics;
+    use crate::{send_batch, Config, KubernetesMetrics, KubernetesMetricsBatch};
+    use reqwest::{Client, Url};
     use serde_json::json;
     use std::assert_eq;
     use std::fs::File;
@@ -1303,5 +1323,44 @@ mod tests {
         assert_eq!(2097152, metric.memory_working_set_bytes);
         assert_eq!(1024, metric.network_rx_bytes);
         assert_eq!(2048, metric.network_tx_bytes);
+    }
+
+    #[test]
+    fn config_debug_output_redacts_api_key() {
+        let config = Config {
+            endpoint: "https://example.com".to_owned(),
+            api_key: "secret-push-api-key".to_owned(),
+        };
+
+        let output = format!("{:?}", config);
+
+        assert!(!output.contains("secret-push-api-key"));
+        assert!(output.contains("https://example.com"));
+        assert!(output.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn send_batch_error_does_not_contain_api_key() {
+        // Bind to a free port and release it again, so that the request is
+        // refused.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("Could not bind to a local port")
+            .local_addr()
+            .expect("Could not read local address")
+            .port();
+        let url = Url::parse(&format!(
+            "http://127.0.0.1:{}/metrics/kubernetes?api_key=secret-push-api-key",
+            port
+        ))
+        .expect("Could not parse URL");
+
+        let error = send_batch(KubernetesMetricsBatch::new(), &url, &Client::new())
+            .await
+            .expect_err("Request to a closed port should fail");
+
+        let output = format!("{} {:?}", error, error);
+
+        assert!(!output.contains("secret-push-api-key"));
+        assert!(!output.contains("api_key"));
     }
 }
