@@ -610,14 +610,31 @@ async fn run(
     // Collect all stats/summary data from all nodes
     let mut stats_data = std::collections::HashMap::new();
 
+    // Nodes whose stats could not be fetched in this cycle
+    let mut unreachable_nodes = std::collections::HashSet::new();
+
     for node in &nodes_list {
         let name = node.name_any();
         let url = format!("/api/v1/nodes/{}/proxy/stats/summary", name);
 
         let kube_request = Request::get(url).body(Default::default())?;
-        let kube_response = client
+        // A node whose kubelet cannot be reached (for example, a node that is
+        // not ready) must not prevent metrics from being reported for the
+        // other nodes.
+        let kube_response = match client
             .request::<serde_json::Value>(kube_request.clone())
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                warn!(
+                    "Failed to fetch stats for node {}, skipping it: {}",
+                    name, err
+                );
+                unreachable_nodes.insert(name);
+                continue;
+            }
+        };
 
         trace!("JSON: {:?}", kube_response);
 
@@ -673,6 +690,13 @@ async fn run(
     // Process all pods from Kubernetes API
     for pod in &pods_list {
         if let Some(mut pod_metric) = KubernetesMetrics::from_pod_api(pod) {
+            // Without stats, a pod on an unreachable node would be reported
+            // with zero resource usage and a bogus network delta. Leave it
+            // out until its node can be reached again.
+            if unreachable_nodes.contains(&pod_metric.node_name) {
+                continue;
+            }
+
             // Extract additional metadata from Kubernetes API
             pod_metric.extract_containers(&pods_list);
             pod_metric.extract_pod_labels(&pods_list);
